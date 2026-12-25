@@ -158,6 +158,61 @@ export const computeHistoryUpdateDelay = (
         maxDelay
       );
 
+export interface HistoryUpdateCoalescer {
+  /** Apply the history now, or keep it until `getDelay` has passed since the last applied one. Returns whether it waits. */
+  update: (history: HistoryStates) => boolean;
+  /** Drop a waiting history and ignore later ones, for a replaced or ended subscription */
+  cancel: () => void;
+}
+
+/**
+ * Coalesces live history updates: the first one is applied right away, later
+ * ones wait `getDelay(history)` after the last applied one. Every stream message
+ * carries the complete history, so only the latest waiting one is applied.
+ */
+export const createHistoryUpdateCoalescer = (
+  apply: (history: HistoryStates) => void,
+  getDelay: (history: HistoryStates) => number
+): HistoryUpdateCoalescer => {
+  let lastApplied: number | undefined;
+  let pending: HistoryStates | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelled = false;
+
+  const applyNow = (history: HistoryStates) => {
+    clearTimeout(timer);
+    timer = undefined;
+    pending = undefined;
+    lastApplied = Date.now();
+    apply(history);
+  };
+
+  return {
+    update: (history) => {
+      if (cancelled) {
+        return false;
+      }
+      const wait =
+        lastApplied === undefined
+          ? 0
+          : lastApplied + getDelay(history) - Date.now();
+      if (wait <= 0) {
+        applyNow(history);
+        return false;
+      }
+      pending = history;
+      timer ??= setTimeout(() => applyNow(pending!), wait);
+      return true;
+    },
+    cancel: () => {
+      cancelled = true;
+      clearTimeout(timer);
+      timer = undefined;
+      pending = undefined;
+    },
+  };
+};
+
 export const subscribeHistory = (
   connection: HomeAssistant["connection"],
   getStates: () => HomeAssistant["states"],
