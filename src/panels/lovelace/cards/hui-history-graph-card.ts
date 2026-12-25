@@ -17,6 +17,10 @@ import { consume } from "../../../common/decorators/consume";
 import { consumeEntityStates } from "../../../common/decorators/consume-context-entry";
 import { createSearchParam } from "../../../common/url/search-params";
 import { computeRTL } from "../../../common/util/compute_rtl";
+import {
+  DEFAULT_CHART_WIDTH,
+  MIN_TIME_BETWEEN_UPDATES,
+} from "../../../components/chart/ha-chart-base";
 import "../../../components/chart/state-history-charts";
 import "../../../components/ha-alert";
 import "../../../components/ha-card";
@@ -32,11 +36,15 @@ import {
 } from "../../../data/context";
 import {
   computeHistory,
+  computeHistoryUpdateDelay,
   convertStatisticsToHistory,
+  countHistoryStates,
+  createHistoryUpdateCoalescer,
   mergeHistoryResults,
   subscribeHistoryStatesTimeWindow,
   type HistoryResult,
   type HistoryStates,
+  type HistoryUpdateCoalescer,
 } from "../../../data/history";
 import { fetchStatistics, type Statistics } from "../../../data/recorder";
 import type {
@@ -114,6 +122,8 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
   private _interval?: number;
 
   private _subscribed?: Promise<(() => Promise<void>) | undefined>;
+
+  private _historyUpdates?: HistoryUpdateCoalescer;
 
   private _combinedHistory?: HistoryStates;
 
@@ -231,18 +241,28 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
       return;
     }
 
-    this._subscribed = subscribeHistoryStatesTimeWindow(
-      this._connection,
-      () => this._stateObjs ?? {},
+    // The first message is applied right away, live updates to a large history are coalesced
+    const historyUpdates = createHistoryUpdateCoalescer(
       (combinedHistory) => {
-        if (!this._subscribed) {
-          // Message came in before we had a chance to unload
-          return;
-        }
         this._combinedHistory = combinedHistory;
         this._computeStateHistory();
         this._mergeHistory();
       },
+      (combinedHistory) =>
+        computeHistoryUpdateDelay(
+          countHistoryStates(combinedHistory),
+          this._hoursToShow * 60 * 60 * 1000,
+          (this.clientWidth || DEFAULT_CHART_WIDTH) * window.devicePixelRatio,
+          MIN_TIME_BETWEEN_UPDATES
+        )
+    );
+    this._historyUpdates = historyUpdates;
+
+    this._subscribed = subscribeHistoryStatesTimeWindow(
+      this._connection,
+      () => this._stateObjs ?? {},
+      // Messages that come in after unloading or resubscribing reach a cancelled coalescer
+      (combinedHistory) => historyUpdates.update(combinedHistory),
       this._hoursToShow,
       this._entityIds
     ).catch((err) => {
@@ -359,6 +379,8 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
 
   private _unsubscribeHistory() {
     clearInterval(this._interval);
+    this._historyUpdates?.cancel();
+    this._historyUpdates = undefined;
     if (this._subscribed) {
       this._subscribed.then((unsub) => unsub?.()).catch(() => undefined);
       this._subscribed = undefined;
